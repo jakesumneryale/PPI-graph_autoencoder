@@ -1,4 +1,6 @@
-# Full-cohort target splits (563 targets, homolog-free val/test)
+# Full-cohort target splits (563 targets)
+
+> **Superseded 2026-12-03 by `../full_cohort_splits_seq30/`.** The homology groups here compare RCSB 30% cluster ids fetched on different dates, which the RCSB renumbers between updates, so val/test are NOT homolog-free across batches (39 of the 76 stratified_fold2 test targets have a homolog in train). Kept unchanged because completed runs used these manifests.
 
 Made by `make_full_cohort_splits.py` (repo root). 10 manifests: `{stratified,random}_fold{0..4}.json`,
 plus `target_assignments.csv` (one row per target) and `split_summary.csv` (per-split counts).

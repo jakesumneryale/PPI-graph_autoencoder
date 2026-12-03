@@ -392,3 +392,66 @@ def test_snapshot_epochs_must_precede_the_last_epoch(tmp_path, bad):
     result = subprocess.run([sys.executable, "train_gate.py", "--data", str(tmp_path), *BASE, "--snapshot-epochs", bad],
                             text=True, capture_output=True)
     assert result.returncode != 0 and "snapshot-epochs" in result.stderr
+
+
+@pytest.mark.parametrize("arm", [
+    ["--rank-loss-weight", "0.1", "--targets-per-batch", "1", "--capri-head-weight", "0.2"],
+    ["--decoys-per-target", "1", "--ema-decay", "0.9", "--target-adversary-weight", "0.1"],
+])
+def test_chunked_resume_reproduces_an_uninterrupted_run(tmp_path, arm):
+    """3 epochs in one job == 1 + 1 + 1 epochs with --stop-after-epoch / --resume (CPU, no loader workers: exact),
+    including after a job that died part-way through an epoch left extra history rows behind."""
+    import json
+    data = make_data(tmp_path)
+    base = [a for a in BASE if a != "--no-test-evaluation"]
+    base[base.index("--epochs") + 1] = "3"
+    common = ["--data", str(data), "--validation-only-during-training", "--val-every-steps", "1",
+              "--lr-schedule", "cosine", "--warmup-steps", "1", *base, *arm]
+
+    def run(out, *extra):
+        result = subprocess.run([sys.executable, "train_gate.py", "--output-dir", str(out), *common, *extra],
+                                text=True, capture_output=True)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result
+
+    plain, chunked = tmp_path / "plain", tmp_path / "chunked"
+    run(plain)
+    run(chunked, "--stop-after-epoch", "1")
+    assert not (chunked / "test_predictions.csv").exists() and (chunked / "epoch01" / "test_predictions.csv").exists()
+    # a later job that died mid-epoch: extra rows past the saved state must be dropped on resume
+    with (chunked / "validation_steps.csv").open("a") as fh:
+        fh.write("2,999,0,0,0.5,0.5,0.5,1\n")
+    run(chunked, "--resume", "--stop-after-epoch", "2")
+    assert (chunked / "epoch02" / "snapshot.json").exists() and (chunked / "run_config_resume_epoch01.toml").exists()
+    run(chunked, "--resume")
+
+    for name in ("loss_history.csv", "validation_steps.csv", "test_predictions.csv", "validation_predictions.csv"):
+        pd.testing.assert_frame_equal(pd.read_csv(plain / name), pd.read_csv(chunked / name))
+    a = torch.load(plain / "gate_model.pt", map_location="cpu", weights_only=False)
+    b = torch.load(chunked / "gate_model.pt", map_location="cpu", weights_only=False)
+    assert a["best_step"] == b["best_step"]
+    assert all(torch.equal(a["model_state_dict"][k], b["model_state_dict"][k]) for k in a["model_state_dict"])
+    state = torch.load(chunked / "resume_state.pt", map_location="cpu", weights_only=False)
+    assert state["epoch"] == 3 and (chunked / "reconstruction_summary.csv").exists()
+    lines = (chunked / "dockq_epoch_metrics.jsonl").read_text().splitlines()
+    assert [json.loads(line)["epoch"] for line in lines] == [1, 2, 3]
+
+
+def test_resume_guards(tmp_path):
+    data = make_data(tmp_path)
+    out = tmp_path / "run"
+    common = ["--data", str(data), "--output-dir", str(out), *BASE]
+
+    def run(*extra):
+        return subprocess.run([sys.executable, "train_gate.py", *common, *extra], text=True, capture_output=True)
+
+    assert run("--resume").returncode != 0                                  # nothing to resume
+    assert run("--stop-after-epoch", "1").returncode == 0
+    result = run()                                                          # a fresh run would overwrite it
+    assert result.returncode != 0 and "resume" in result.stderr
+    result = run("--resume", "--lr", "0.01")                                # training options must match
+    assert result.returncode != 0 and "differ" in result.stderr
+    assert run("--resume", "--num-workers", "0", "--stop-after-epoch", "2").returncode == 0   # job options may change
+    result = run("--resume")                                                # already finished
+    assert result.returncode != 0 and "already completed" in result.stderr
+    assert run("--stop-after-epoch", "3").returncode != 0                   # beyond --epochs

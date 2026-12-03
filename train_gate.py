@@ -39,7 +39,7 @@ from anti_memorization import (
     dann_coefficient,
 )
 from EGNN_model import build_graph_model
-from gate_config import parse_args_with_config, write_run_config
+from gate_config import parse_args_with_config, render_config, write_run_config
 from evaluate_gate_reconstruction import evaluate_checkpoint, write_csv
 from protein_hdf5_dataset import (
     DEFAULT_EDGE_FEATURES,
@@ -593,6 +593,50 @@ class TrainingState(SimpleNamespace):
     """Mutable step bookkeeping shared by run_epoch and mid-epoch validation."""
 
 
+# Options that may differ between the jobs of one chunked (--resume) run: they change how a job runs, not what it trains.
+RESUME_JOB_OPTIONS = frozenset({
+    "resume", "stop_after_epoch", "snapshot_epochs", "num_workers", "cpu_threads", "persistent_workers",
+    "prefetch_factor", "worker_start_method", "config", "device", "eval_log_every", "print_config",
+})
+RESUME_STATE_NAME = "resume_state.pt"
+
+
+def rng_state() -> dict:
+    import numpy as np
+    return dict(python=random.getstate(), numpy=np.random.get_state(), torch=torch.get_rng_state(),
+                cuda=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None)
+
+
+def set_rng_state(saved: dict) -> None:
+    import numpy as np
+    random.setstate(saved["python"])
+    np.random.set_state(saved["numpy"])
+    torch.set_rng_state(saved["torch"])
+    if saved["cuda"] is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(saved["cuda"])
+
+
+def trim_resumed_history(output_dir: Path, epoch: int, global_step: int) -> None:
+    """Drop rows written after the saved state (a job that died part-way through an epoch), so a resumed run's
+    history files read as if it had never stopped."""
+    for name, keep in (("loss_history.csv", lambda row: int(row["epoch"]) <= epoch),
+                       ("validation_steps.csv", lambda row: int(row["global_step"]) <= global_step)):
+        path = output_dir / name
+        if not path.exists():
+            continue
+        with path.open(newline="", encoding="ascii") as fh:
+            reader = csv.DictReader(fh)
+            fields, rows = reader.fieldnames, [row for row in reader if keep(row)]
+        with path.open("w", newline="", encoding="ascii") as fh:
+            writer = csv.DictWriter(fh, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+    path = output_dir / "dockq_epoch_metrics.jsonl"
+    if path.exists():
+        lines = [line for line in path.read_text().splitlines() if line and json.loads(line)["epoch"] <= epoch]
+        path.write_text("".join(line + "\n" for line in lines))
+
+
 def run_epoch(model, loader, optimizer, device, args, train: bool, balancer=None, scheduler=None,
               adversary=None, state=None, ema=None, step_callback=None, capri_head=None) -> dict[str, float]:
     model.train(train)
@@ -875,6 +919,16 @@ def main() -> None:
     parser.add_argument("--snapshot-epochs", default="",
                         help="Comma-separated epochs (before the last) after which the best checkpoint so far is "
                              "evaluated on validation and test into <output-dir>/epochNN/; training then continues.")
+    parser.add_argument("--stop-after-epoch", type=int, default=0,
+                        help="Chunked training: end this job after the given epoch. The best checkpoint so far is "
+                             "then evaluated on validation and test into <output-dir>/epochNN/ (as --snapshot-epochs), "
+                             "and the final evaluation runs only when this equals --epochs. Continue with --resume. "
+                             "0 = train to --epochs.")
+    parser.add_argument("--resume", action="store_true",
+                        help="Continue the run in --output-dir from its resume_state.pt (written at every epoch end). "
+                             "Training options must match the original run; job-level options (workers, threads, "
+                             "--stop-after-epoch, --snapshot-epochs) may differ. The cosine schedule keeps its "
+                             "original length (--epochs), so a run cannot be extended past it.")
     parser.add_argument("--dockq-weight-exponent", type=float, default=.5)
     parser.add_argument("--initialize-checkpoint", default=None)
     parser.add_argument("--evaluation-only", action="store_true")
@@ -942,6 +996,10 @@ def main() -> None:
         parser.error("snapshot-epochs must be a comma-separated list of epoch numbers")
     if any(not 1 <= e < args.epochs for e in snapshot_epochs):
         parser.error("snapshot-epochs must lie between 1 and epochs - 1 (the last epoch is always evaluated)")
+    if args.stop_after_epoch and not 1 <= args.stop_after_epoch <= args.epochs:
+        parser.error("stop-after-epoch must lie between 1 and epochs")
+    if args.resume and (args.initialize_checkpoint or args.evaluation_only or args.prepare_splits_only):
+        parser.error("resume continues a from-scratch training run")
     if not math.isfinite(args.target_adversary_weight) or args.target_adversary_weight < 0:
         parser.error("target-adversary-weight must be finite and nonnegative")
     if not (0 <= args.edge_dropout < 1 and 0 <= args.node_feature_mask < 1 and args.ca_dist_noise >= 0):
@@ -987,6 +1045,8 @@ def main() -> None:
         torch.set_num_interop_threads(1)
         print(f"CPU execution: main PyTorch threads={torch.get_num_threads()}, interop={torch.get_num_interop_threads()}, loader workers={args.num_workers}; persistent workers={args.persistent_workers}", flush=True)
     apply_cluster_path_defaults(args)
+    # Options as given (before the run adds derived attributes), for the --resume consistency check.
+    resume_options = {k: v for k, v in vars(args).items() if not k.startswith("_") and k not in RESUME_JOB_OPTIONS}
 
     if not 0.0 <= args.test_fraction < 1.0:
         raise ValueError("--test-fraction must be in [0, 1).")
@@ -1056,7 +1116,28 @@ def main() -> None:
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    print(f"Run configuration written to {write_run_config(args, parser, output_dir)}", flush=True)
+    resume_state_path = output_dir / RESUME_STATE_NAME
+    resumed = None
+    if args.resume:
+        if not resume_state_path.exists():
+            raise FileNotFoundError(f"--resume: no {RESUME_STATE_NAME} in {output_dir}")
+        resumed = torch.load(resume_state_path, map_location="cpu", weights_only=False)
+        changed = {k: (resumed["options"].get(k), v) for k, v in resume_options.items() if resumed["options"].get(k) != v}
+        changed.update({k: (v, None) for k, v in resumed["options"].items() if k not in resume_options})
+        if changed:
+            raise ValueError(f"--resume: training options differ from the original run: {changed}")
+        last = args.stop_after_epoch or args.epochs
+        if resumed["epoch"] >= last:
+            raise ValueError(f"--resume: the run has already completed epoch {resumed['epoch']} (asked to stop after {last})")
+        config_path = output_dir / f"run_config_resume_epoch{resumed['epoch']:02d}.toml"
+        config_path.write_text(render_config(args, parser))
+        print(f"Resuming after epoch {resumed['epoch']} (global step {resumed['global_step']}); job configuration "
+              f"written to {config_path}", flush=True)
+    else:
+        if resume_state_path.exists():
+            raise FileExistsError(f"{output_dir} holds a resumable run ({RESUME_STATE_NAME}); pass --resume or use a new "
+                                  "--output-dir")
+        print(f"Run configuration written to {write_run_config(args, parser, output_dir)}", flush=True)
     checkpoint_path = output_dir / "gate_model.pt"
     history_path = output_dir / "loss_history.csv"
     test_predictions_path = output_dir / "test_predictions.csv"
@@ -1163,7 +1244,8 @@ def main() -> None:
                   f"DockQ {args.dockq_hinge_start:g}, normalizer {args._hinge['normalizer']:.4f}", flush=True)
         (output_dir / "dockq_training_distribution.json").write_text(json.dumps(profile, indent=2) + "\n")
         print(f"DockQ training bins: {profile['counts']}; active weights: {args.dockq_bin_weights}", flush=True)
-        (output_dir / "dockq_epoch_metrics.jsonl").write_text("")
+        if resumed is None:
+            (output_dir / "dockq_epoch_metrics.jsonl").write_text("")
 
     initial_checkpoint = None
     if args.initialize_checkpoint:
@@ -1311,6 +1393,37 @@ def main() -> None:
     print(f"Checkpoint selected on: val_{args.checkpoint_metric}")
 
     state.best_val_metric = float("inf")
+    start_epoch = 0
+    if resumed is not None:
+        # Everything the epoch loop carries from one epoch to the next, as it stood at the end of the saved epoch.
+        if resumed["edge_feature_stats"] != edge_feature_stats:
+            raise ValueError("--resume: edge-feature statistics differ from the original run")
+        if resumed["train_batches"] != len(train_loader):
+            raise ValueError("--resume: the training split has a different number of batches than the original run")
+        model.load_state_dict(resumed["model_state_dict"])
+        optimizer.load_state_dict(resumed["optimizer_state_dict"])
+        if scheduler is not None:
+            scheduler.load_state_dict(resumed["scheduler_state_dict"])
+        for name, module in (("capri_head", capri_head), ("adversary", adversary)):
+            if module is not None:
+                module.load_state_dict(resumed[f"{name}_state_dict"])
+        if ema is not None:
+            ema.shadow, ema.updates = resumed["ema_shadow"], resumed["ema_updates"]
+        if balancer is not None:
+            balancer = resumed["balancer"]
+        for sampler in (train_loader.batch_sampler, train_loader.sampler):
+            if hasattr(sampler, "epoch"):
+                sampler.epoch = resumed["sampler_epoch"]
+        state.global_step = resumed["global_step"]
+        state.best_val_metric = resumed["best_val_metric"]
+        state.last_validated_step, state.last_val_metrics = resumed["last_validated_step"], resumed["last_val_metrics"]
+        # The best checkpoint as of the saved epoch (a job that died later may have overwritten it).
+        if resumed["best_checkpoint"] is not None:
+            checkpoint_path.write_bytes(resumed["best_checkpoint"])
+        trim_resumed_history(output_dir, resumed["epoch"], resumed["global_step"])
+        start_epoch = resumed["epoch"]
+        set_rng_state(resumed["rng"])
+    last_epoch = args.stop_after_epoch or args.epochs
     if initial_checkpoint is not None:
         initial_metrics = run_epoch(model, val_loader, optimizer, device, args, train=False, balancer=balancer)
         state.best_val_metric = initial_metrics[args.checkpoint_metric]
@@ -1352,8 +1465,31 @@ def main() -> None:
         torch.save(payload, checkpoint_path)
 
     validation_steps_path = output_dir / "validation_steps.csv"
-    with validation_steps_path.open("w", newline="", encoding="ascii") as steps_file:
-        csv.DictWriter(steps_file, fieldnames=VALIDATION_STEP_FIELDS).writeheader()
+    if resumed is None:
+        with validation_steps_path.open("w", newline="", encoding="ascii") as steps_file:
+            csv.DictWriter(steps_file, fieldnames=VALIDATION_STEP_FIELDS).writeheader()
+
+    def save_resume_state(epoch: int) -> None:
+        """Written at every epoch end (atomically), so a job can stop after any epoch and --resume continues it."""
+        payload = dict(
+            epoch=epoch, global_step=state.global_step, options=resume_options, train_batches=len(train_loader),
+            edge_feature_stats=edge_feature_stats, model_state_dict=model.state_dict(),
+            optimizer_state_dict=optimizer.state_dict(),
+            scheduler_state_dict=scheduler.state_dict() if scheduler is not None else None,
+            capri_head_state_dict=capri_head.state_dict() if capri_head is not None else None,
+            adversary_state_dict=adversary.state_dict() if adversary is not None else None,
+            ema_shadow=ema.shadow if ema is not None else None, ema_updates=ema.updates if ema is not None else None,
+            balancer=balancer,
+            sampler_epoch=next((s.epoch for s in (train_loader.batch_sampler, train_loader.sampler) if hasattr(s, "epoch")),
+                               None),
+            best_val_metric=state.best_val_metric, last_validated_step=state.last_validated_step,
+            last_val_metrics=state.last_val_metrics,
+            best_checkpoint=checkpoint_path.read_bytes() if checkpoint_path.exists() else None,
+            rng=rng_state(),
+        )
+        tmp = resume_state_path.with_suffix(".tmp")
+        torch.save(payload, tmp)
+        tmp.replace(resume_state_path)
 
     def validate(epoch: int, end_of_epoch: bool) -> tuple[dict[str, float], bool]:
         """Validate the current (or EMA) weights; checkpoint them if they beat the best so far."""
@@ -1411,12 +1547,13 @@ def main() -> None:
             torch.cuda.set_rng_state_all(rng_states[2])
         print(f"Snapshot after epoch {epoch}: {snapshot_dir} ({(time.monotonic() - start) / 60:.1f} min)", flush=True)
 
-    with history_path.open("w", newline="", encoding="ascii") as history_file:
+    with history_path.open("w" if resumed is None else "a", newline="", encoding="ascii") as history_file:
         writer = csv.DictWriter(history_file, fieldnames=make_history_fieldnames(
             adversary is not None, capri=capri_head is not None, rank=bool(args.rank_loss_weight)))
-        writer.writeheader()
+        if resumed is None:
+            writer.writeheader()
 
-        for epoch in range(1, args.epochs + 1):
+        for epoch in range(start_epoch + 1, last_epoch + 1):
             print(f"Starting epoch {epoch:03d}...")
             epoch_start = time.monotonic()
             train_metrics = run_epoch(
@@ -1460,8 +1597,14 @@ def main() -> None:
                 message += " saved"
             message += f" ({(time.monotonic() - epoch_start) / 60:.1f} min)"
             print(message, flush=True)
-            if epoch in parse_snapshot_epochs(args.snapshot_epochs):
+            if epoch in parse_snapshot_epochs(args.snapshot_epochs) or epoch == args.stop_after_epoch < args.epochs:
                 write_snapshot(epoch)
+            save_resume_state(epoch)
+
+    if last_epoch < args.epochs:
+        print(f"Stopped after epoch {last_epoch} of {args.epochs} (--stop-after-epoch). Best checkpoint so far evaluated in "
+              f"{output_dir / f'epoch{last_epoch:02d}'}; continue with --resume.", flush=True)
+        return
 
     checkpoint = torch.load(checkpoint_path, map_location=device)
     model.load_state_dict(checkpoint["model_state_dict"])

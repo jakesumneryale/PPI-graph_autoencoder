@@ -2,22 +2,34 @@
 563-target cohort (146 original + 204 batch 1 + 131 batch 2 + 82 batch 3).
 
 Differs from make_expanded_target_splits.py (350 targets) in one substantive way: EVERY target
-that shares a 30% chain cluster with any other target in the cohort is pinned to train in every
-fold, not just the batch-1 targets flagged training_only. Validation and test therefore contain
-only targets with no monomeric homolog anywhere in the cohort, which removes the homolog-leakage
-objection a reviewer would otherwise raise against the expanded training set.
+with a chain homolog anywhere else in the cohort is pinned to train in every fold, not just the
+batch-1 targets flagged training_only. Validation and test therefore contain only targets with no
+monomeric homolog anywhere in the cohort, which removes the homolog-leakage objection a reviewer
+would otherwise raise against the expanded training set.
+
+Homology (--homology):
+* sequence (default, -> gate_run/full_cohort_splits_seq30): two chains of different targets are
+  homologous if their Smith-Waterman alignment (gate_run/sequence_homology/chain_pairs.csv, made by
+  sequence_homology_groups.py) has >= 30% identity over the aligned columns, covers >= 80% of the
+  shorter chain, and E <= 1e-3 (shorter chain searched against all 1,126 chains). One consistent
+  comparison of every chain against every other.
+* rcsb (-> gate_run/full_cohort_splits, the previous splits): shared RCSB 30% cluster ids. Kept only
+  to reproduce the old manifests. The ids were fetched on different dates per batch and the RCSB
+  renumbers them between updates, so this misses homologs across batches (48 target pairs in the
+  cohort are the same complex).
 
 * Difficulty = Fig. 4-style average Spearman rho of the raw ZRank2, PyDock and Rosetta scores
   with DockQ on each target's sampled set (lower = easier). Quintile bins over all 563.
-* 179 of the 563 targets sit in a multi-target homology group and are pinned to train;
-  the 384 singletons are eligible for val/test.
+* sequence: 363 targets have a homolog in the cohort and are pinned to train; 200 are eligible.
+  (rcsb: 179 pinned, 384 eligible.)
 * Each scheme is a 5-fold partition: every eligible target is in test exactly once.
   Validation (~10% of the cohort) is drawn from the non-test eligible targets.
 
 Graphs live in two directories on Bouchet (the original 146 and the 417 expansion targets),
 so each target's path is resolved per source.
 
-    python3 make_full_cohort_splits.py
+    python3 make_full_cohort_splits.py --val-fraction 0.07      # sequence homology, val ~ test size
+    python3 make_full_cohort_splits.py --homology rcsb           # reproduces the old full_cohort_splits
 
 Manifests use the train_gate.py --split-manifest format.
 """
@@ -43,6 +55,9 @@ N_FOLDS = 5
 N_BINS = 5
 TOOLS = (('ZRank2', 'ZRank'), ('PyDock', 'PyDock'), ('Rosetta', 'Rosetta'))
 BATCH23 = EXPANSION / 'results' / 'batch23_pull_20261104'
+HERE = Path(__file__).resolve().parent
+CHAIN_PAIRS = HERE / 'gate_run' / 'sequence_homology' / 'chain_pairs.csv'
+SEQ_ID_MIN, SEQ_COV_MIN, SEQ_E_MAX = 0.30, 0.80, 1e-3
 
 
 def rho_from_dir(folder: Path) -> list[dict]:
@@ -106,6 +121,19 @@ def homology_groups(clusters: dict[str, set]) -> dict[str, int]:
     return {pdb: i for i, comp in enumerate(comps) for pdb in comp}
 
 
+def sequence_homology_groups(targets: list[str]) -> dict[str, int]:
+    """Connected components over chain homology from one all-vs-all alignment (see module docstring)."""
+    p = pd.read_csv(CHAIN_PAIRS)
+    cov_short = np.where(p.len_1 <= p.len_2, p.cov_1, p.cov_2)
+    hit = (p.identity >= SEQ_ID_MIN) & (cov_short >= SEQ_COV_MIN) & (p.evalue <= SEQ_E_MAX)
+    assert set(p.target_1) | set(p.target_2) <= set(targets)
+    graph = nx.Graph()
+    graph.add_nodes_from(targets)
+    graph.add_edges_from(zip(p.target_1[hit], p.target_2[hit]))
+    comps = sorted((sorted(c) for c in nx.connected_components(graph)), key=lambda c: c[0])
+    return {pdb: i for i, comp in enumerate(comps) for pdb in comp}
+
+
 def random_partition(groups: pd.Series, n: int, rng: random.Random) -> list[list[str]]:
     by_group = {g: list(ts) for g, ts in groups.groupby(groups).groups.items()}
     order = list(by_group)
@@ -143,8 +171,12 @@ def main() -> None:
                         help='graphs of the original 146 targets')
     parser.add_argument('--expansion-dir', default='/gpfs/boyd/pi/pi_co54/jas485/ppi_expansion_graphs',
                         help='graphs of the 417 batch 1/2/3 targets')
-    parser.add_argument('--out', type=Path,
-                        default=Path(__file__).resolve().parent / 'gate_run' / 'full_cohort_splits')
+    parser.add_argument('--homology', choices=('sequence', 'rcsb'), default='sequence',
+                        help='sequence: one all-vs-all chain alignment (default). rcsb: stored RCSB 30%% '
+                             'cluster ids (previous splits; misses cross-batch homologs).')
+    parser.add_argument('--out', type=Path, default=None,
+                        help='default gate_run/full_cohort_splits_seq30 (sequence) or '
+                             'gate_run/full_cohort_splits (rcsb)')
     parser.add_argument('--homolog-policy', choices=('strict', 'priority'), default='strict',
                         help="strict: every target with a homolog in the cohort is pinned to train. "
                              "priority: within each homology group the earliest-tier members stay "
@@ -152,6 +184,9 @@ def main() -> None:
     parser.add_argument('--val-fraction', type=float, default=0.1)
     parser.add_argument('--seed', type=int, default=5)
     args = parser.parse_args()
+    if args.out is None:
+        args.out = HERE / 'gate_run' / ('full_cohort_splits_seq30' if args.homology == 'sequence'
+                                        else 'full_cohort_splits')
 
     original = sorted({p.lower() for p in (EXPANSION / 'existing_146.txt').read_text().split()})
     prepared2 = {l.strip().lower() for l in (EXPANSION / 'prepared_batch2' / 'prepared_targets.txt').read_text().split()}
@@ -178,8 +213,10 @@ def main() -> None:
 
     rho['difficulty'] = rho[[m for m, _ in TOOLS]].mean(1)
     rho['source'] = pd.Series(source)
-    clusters = cohort_clusters(original, batches)
-    rho['group'] = pd.Series(homology_groups(clusters))
+    if args.homology == 'sequence':
+        rho['group'] = pd.Series(sequence_homology_groups(sorted(rho.index)))
+    else:
+        rho['group'] = pd.Series(homology_groups(cohort_clusters(original, batches)))
     sizes = rho.group.value_counts()
     rho['group_size'] = rho.group.map(sizes)
     if args.homolog_policy == 'strict':
@@ -196,7 +233,7 @@ def main() -> None:
     eligible = rho[~rho.training_only]
     fixed_train = sorted(rho.index[rho.training_only])
     n_val = int(round(len(rho) * args.val_fraction))
-    print(f'cohort {len(rho)}, policy {args.homolog_policy}: {len(fixed_train)} pinned to train, '
+    print(f'cohort {len(rho)}, homology {args.homology}, policy {args.homolog_policy}: {len(fixed_train)} pinned to train, '
           f'{len(eligible)} eligible for val/test')
 
     def path(t: str) -> str:
@@ -246,6 +283,9 @@ def main() -> None:
                 'cohort': len(rho),
                 'difficulty': 'mean Spearman rho(raw ZRank2/PyDock/Rosetta score, DockQ), sampled set',
                 'homolog_policy': args.homolog_policy,
+                **({'homology': f'chain alignment: identity >= {SEQ_ID_MIN}, coverage of shorter chain >= '
+                                f'{SEQ_COV_MIN}, E <= {SEQ_E_MAX} (gate_run/sequence_homology/chain_pairs.csv)'}
+                   if args.homology == 'sequence' else {}),
                 'training_only_targets': fixed_train,
                 'splits': {s: {'target_count': len(ts), 'targets': ts, 'paths': [path(t) for t in ts]}
                            for s, ts in splits.items()},
