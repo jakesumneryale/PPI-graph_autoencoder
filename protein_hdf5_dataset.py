@@ -6,6 +6,7 @@ import argparse
 import csv
 from dataclasses import dataclass
 import os
+import sys
 from pathlib import Path
 from typing import Iterable, Sequence
 import warnings
@@ -226,6 +227,30 @@ def _concatenate_feature_matrices(matrices: Sequence[np.ndarray]) -> np.ndarray:
     return np.concatenate(non_empty, axis=1)
 
 
+_NEXT_GEN = Path(__file__).resolve().parent / "gate_run" / "next_gen"
+if str(_NEXT_GEN) not in sys.path:
+    sys.path.insert(0, str(_NEXT_GEN))
+from geometry_features import PACKING_SCALES as _PACKING_SCALES_TUPLE  # noqa: E402
+PACKING_SCALES = np.asarray(_PACKING_SCALES_TUPLE, dtype=np.float32)
+
+# One open sidecar handle per process, keyed by pid so a forked or spawned loader worker never inherits or
+# pickles another process's handle (h5py objects cannot be pickled). The samplers walk one target at a time,
+# so a handful of handles covers a whole epoch and saves an open per decoy.
+_SIDECAR_HANDLES: dict[tuple[int, Path], h5py.File] = {}
+
+
+def _open_sidecar(path: Path) -> h5py.File:
+    key = (os.getpid(), path)
+    handle = _SIDECAR_HANDLES.get(key)
+    if handle is None:
+        for stale in [k for k in _SIDECAR_HANDLES if k[0] != os.getpid()]:
+            _SIDECAR_HANDLES.pop(stale)
+        if len(_SIDECAR_HANDLES) > 4:
+            _SIDECAR_HANDLES.popitem()[1].close()
+        handle = _SIDECAR_HANDLES[key] = h5py.File(path, "r")
+    return handle
+
+
 class ProteinGraphHDF5Dataset(Dataset):
     """Lazily read PPI graph samples from one or more HDF5 files.
 
@@ -260,8 +285,18 @@ class ProteinGraphHDF5Dataset(Dataset):
         require_pos: bool = False,
         esm_sidecar_dir: str | Path | None = None,
         exclude_models: bool | None = None,
+        geometry_sidecar_dir: str | Path | None = None,
+        use_packing: bool = False,
+        use_native_reference: bool = False,
     ) -> None:
         self.paths = _resolve_hdf5_paths(paths)
+        # Sidecars written by gate_run/next_gen/build_geometry_sidecars.py: C-alpha positions, packing
+        # descriptors, per-residue deviation from native and per-edge native-contact labels.
+        self.geometry_sidecar_dir = Path(geometry_sidecar_dir) if geometry_sidecar_dir else None
+        self.use_packing = bool(use_packing)
+        self.use_native_reference = bool(use_native_reference)
+        if (self.use_packing or self.use_native_reference) and self.geometry_sidecar_dir is None:
+            raise ValueError("packing features and native references need geometry_sidecar_dir")
         self.esm_sidecar_dir = Path(esm_sidecar_dir) if esm_sidecar_dir else None
         self.use_esm = use_esm
         self.require_pos = require_pos
@@ -542,6 +577,9 @@ class ProteinGraphHDF5Dataset(Dataset):
         x = _concatenate_feature_matrices((x_hdf5, x_optional))
         contacts = np.asarray(group["edge_features"]["contacts"][()], dtype=np.int64)
         edge_attr = self._stack_edge_features(group["edge_features"])
+        sidecar = self._read_geometry_sidecar(sample, num_nodes, len(contacts))
+        if self.use_packing:
+            x = _concatenate_feature_matrices((x, sidecar["packing"]))
 
         if contacts.ndim != 2 or contacts.shape[1] != 2:
             raise ValueError(f"contacts must have shape [num_edges, 2], got {contacts.shape}.")
@@ -558,12 +596,15 @@ class ProteinGraphHDF5Dataset(Dataset):
             valid_edges &= contacts[:, 0] != contacts[:, 1]
         contacts = contacts[valid_edges]
         edge_attr = edge_attr[valid_edges]
+        edge_native = sidecar["edge_native"][valid_edges] if sidecar.get("edge_native") is not None else None
 
         edge_index = torch.from_numpy(contacts.T.copy()).long()
         edge_attr_tensor = torch.from_numpy(edge_attr).float()
         if self.make_undirected and edge_index.numel() > 0:
             edge_index = torch.cat([edge_index, edge_index.flip(0)], dim=1)
             edge_attr_tensor = torch.cat([edge_attr_tensor, edge_attr_tensor], dim=0)
+            if edge_native is not None:
+                edge_native = np.concatenate([edge_native, edge_native])
 
         data = Data(
             x=torch.from_numpy(x).float(),
@@ -587,10 +628,47 @@ class ProteinGraphHDF5Dataset(Dataset):
                 if key == "pos" and values.shape[1] != 3:
                     raise ValueError("pos must have shape [N, 3]")
                 setattr(data, attr, torch.from_numpy(values))
+        if sidecar.get("pos") is not None:
+            data.pos = torch.from_numpy(sidecar["pos"])
+        if edge_native is not None:
+            data.edge_native = torch.from_numpy(edge_native.astype(np.float32))
+        if sidecar.get("node_dev") is not None:
+            data.node_dev = torch.from_numpy(sidecar["node_dev"])
+            data.target_shift = torch.from_numpy(sidecar["target_shift"])
+            data.lrmsd = torch.tensor([sidecar["lrmsd"]], dtype=torch.float32)
+            data.n_native_contacts = torch.tensor([sidecar["n_native_contacts"]], dtype=torch.float32)
+            data.fnat = torch.tensor([sidecar["fnat"]], dtype=torch.float32)
         if self._has_target(group):
             target = float(group["target_scores"][self.target_name][()])
             data.y = torch.tensor([target], dtype=torch.float32)
         return data
+
+    def _read_geometry_sidecar(self, sample: HDF5GraphKey, num_nodes: int, num_edges: int) -> dict:
+        """pos / packing / node_dev / edge_native for this decoy, or empty when sidecars are off."""
+        if self.geometry_sidecar_dir is None:
+            return {}
+        path = self.geometry_sidecar_dir / f"{sample.path.stem}.hdf5"
+        if not path.exists():
+            raise FileNotFoundError(f"{sample}: no geometry sidecar at {path}")
+        handle = _open_sidecar(path)
+        if sample.group_name not in handle:
+            raise KeyError(f"{sample}: {sample.group_name} missing from {path}")
+        group = handle[sample.group_name]
+        out = {"pos": np.asarray(group["pos"][()], dtype=np.float32)}
+        if self.use_packing:
+            out["packing"] = np.asarray(group["packing"][()], dtype=np.float32) / PACKING_SCALES
+        if self.use_native_reference:
+            out["node_dev"] = np.asarray(group["node_dev"][()], dtype=np.float32)
+            out["target_shift"] = np.asarray(group["target_shift"][()], dtype=np.float32)
+            out["edge_native"] = np.asarray(group["edge_native"][()], dtype=np.float32)
+            out["n_native_contacts"] = float(group.attrs["n_native_contacts"])
+            out["fnat"] = float(group.attrs["fnat"])
+            out["lrmsd"] = float(group.attrs["lrmsd"])
+        for key, expected in (("pos", num_nodes), ("packing", num_nodes), ("node_dev", num_nodes),
+                              ("target_shift", num_nodes), ("edge_native", num_edges)):
+            if out.get(key) is not None and len(out[key]) != expected:
+                raise ValueError(f"{sample}: sidecar {key} has {len(out[key])} rows, expected {expected}")
+        return out
 
     def _read_legacy_graph(self, group: h5py.Group) -> Data:
         x = _as_float_matrix(group["X"][()])

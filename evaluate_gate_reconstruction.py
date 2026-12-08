@@ -556,7 +556,11 @@ def evaluate_checkpoint(
         edge_feature_stats=edge_feature_stats,
         use_esm=checkpoint_args.get("use_esm", False),
         esm_sidecar_dir=checkpoint_args.get("esm_sidecar_dir"),
-        require_pos=checkpoint_args.get("architecture", "gat") == "egnn",
+        require_pos=False,
+        # The geometry sidecar carries both the packing columns (part of the node features the checkpoint was
+        # trained with) and the coordinates the equivariant encoder needs.
+        geometry_sidecar_dir=checkpoint_args.get("geometry_sidecar_dir"),
+        use_packing=checkpoint_args.get("use_packing", False),
     )
     print(
         "Building evaluation dataloader with "

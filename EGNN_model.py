@@ -44,6 +44,7 @@ class EquivariantGraphAutoencoder(GraphAttentionAutoencoder):
         self.equivariant_layers = nn.ModuleList(
             EquivariantLayer(width, self.in_edge_feats) for _ in range(self.num_gat_layers))
         self.node_projector = nn.Linear(width, self.latent_dim)
+        self.last_correction = None
 
     def encode_geometry(self, data):
         pos = getattr(data, "pos", None)
@@ -56,11 +57,19 @@ class EquivariantGraphAutoencoder(GraphAttentionAutoencoder):
         return self.node_projector(h), pos
 
     def encode(self, data):
-        node_z, _ = self.encode_geometry(data)
+        node_z, pos = self.encode_geometry(data)
+        # The displacement the equivariant layers applied: the model's estimate of where each residue has to
+        # move to reach its native position. next_gen.py supervises it and scores from its invariants.
+        self.last_correction = pos - data.pos.float()
         batch = getattr(data, "batch", None)
         if batch is None:
             batch = torch.zeros(len(node_z), dtype=torch.long, device=node_z.device)
         return node_z, self.graph_projector(self.pool_nodes(node_z, batch, data))
+
+    def decode(self, node_z, graph_z, data):
+        decoded = super().decode(node_z, graph_z, data)
+        decoded["correction"] = getattr(self, "last_correction", None)
+        return decoded
 
 
 def build_graph_model(architecture="gat", **kwargs):

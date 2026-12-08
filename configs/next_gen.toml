@@ -1,0 +1,65 @@
+# Shared settings for the five next-generation experiments (gate_run/NEXT_MODEL_PROPOSAL.md).
+#
+# This is the production CV recipe (configs/gate_rank.toml plus the overrides submit_cv_production.sh applies)
+# with two deliberate differences, so an arm is one fold x 3 seeds instead of five folds x 3 seeds:
+#
+#   epochs = 5          the production runs all chose their best checkpoint at epoch 2-7, so 5 epochs is enough
+#                       to rank the arms against each other; it is not a production budget.
+#   targets_per_batch   stays at 2 (2 targets x 8 decoys), as in production, which the ranking and selection
+#                       objectives need.
+#
+# Each arm adds its own flags on the command line, from cluster/submit_next_gen.sh:
+#
+#   baseline     --rank-loss-weight 0.3
+#   sampling     --rank-loss-weight 0.3 --top-heavy-fraction 0.5
+#   selection    --selection-loss-weight 0.5 --selection-head
+#   packing      --rank-loss-weight 0.3 --use-packing
+#   decomposed   --rank-loss-weight 0.3 --decomposed-weight 1.0 --composed-dockq-weight 1.0 --use-composed-dockq
+#   egnn         --architecture egnn --correction-weight 1.0 --correction-score-weight 1.0
+#
+# The data, model-list, split-manifest and geometry-sidecar paths are also set by the submit script.
+
+[features]
+node_features = ["aa_type", "chain", "interface_nodes", "interface_node_degree", "rsasa_i_node"]
+edge_features = ["interface_edges", "ca_dist", "voronoi_contact_area", "voronoi_contact_missing", "v_es"]
+edge_recon_features = ["interface_edges", "ca_dist"]
+edge_feature_transforms = "voronoi_contact_area=log1p"
+standardize_edge_features = ["voronoi_contact_area", "v_es"]
+edge_stats_seed = 7
+
+[model]
+hidden_dim = 64
+latent_dim = 32
+gat_heads = 4
+dropout = 0.3
+residual_connections = true
+pooling = "combined"
+
+[optimization]
+epochs = 5
+batch_size = 16
+lr = 3e-4
+lr_schedule = "cosine"
+warmup_steps = 1000
+seed = 7
+targets_per_batch = 2
+
+[loss]
+loss_weight_mode = "fixed"
+reconstruction_lambda = 1.0
+dockq_range_weighting = "inverse-sqrt"
+dockq_weight_exponent = 0.5
+rank_temperature = 0.1
+
+[evaluation]
+checkpoint_metric = "target_mse"
+val_every_steps = 10000
+validation_only_during_training = true
+dockq_range_diagnostics = true
+
+[runtime]
+device = "cuda"
+num_workers = 7
+worker_start_method = "spawn"
+cpu_threads = 1
+output_dir = "runs/next_gen"

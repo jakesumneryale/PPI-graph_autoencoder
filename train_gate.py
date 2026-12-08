@@ -27,6 +27,9 @@ except ImportError:  # pragma: no cover - compatibility fallback for older PyG.
 from dockq_objectives import fit_range_weights, read_training_labels, weighted_dockq_mse, prediction_report, bin_indices
 from dockq_objectives import (CAPRI_CLASSES, CapriHead, capri_class, fit_hinge_normalizer, hinge_dockq_mse,
                               pairwise_rank_loss)
+from next_gen import (NEXT_GEN_HISTORY_NAMES, NEXT_GEN_LOSS_NAMES, NEXT_GEN_LOSS_WEIGHTS, NextGenHeads,
+                      TopHeavyGroupedBatchSampler,
+                      annealed_temperature, export_columns, ranking_score, reported_quality, selection_loss)
 
 from GATE_model import GraphAttentionAutoencoder
 from anti_memorization import (
@@ -289,7 +292,8 @@ def save_target_split_manifest(
     output_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="ascii")
 
 
-def make_history_fieldnames(adversary: bool = False, capri: bool = False, rank: bool = False) -> list[str]:
+def make_history_fieldnames(adversary: bool = False, capri: bool = False, rank: bool = False,
+                            next_gen: tuple[str, ...] = ()) -> list[str]:
     fieldnames = ["epoch"]
     for split_name in ("train", "val", "test"):
         fieldnames.extend(f"{split_name}_{metric_name}" for metric_name in LOSS_METRIC_NAMES)
@@ -304,6 +308,10 @@ def make_history_fieldnames(adversary: bool = False, capri: bool = False, rank: 
         fieldnames.extend(f"{split}_{name}" for split in ("train", "val") for name in CAPRI_HISTORY_NAMES)
     if rank:
         fieldnames.extend(f"train_{name}" for name in RANK_HISTORY_NAMES)
+    for name in next_gen:
+        fieldnames.extend(f"{split}_{name}" for split in ("train", "val"))
+    if next_gen:
+        fieldnames.append("train_selection_temperature")
     return fieldnames
 
 
@@ -329,18 +337,21 @@ def flatten_history_row(epoch: int, metrics_by_split: dict[str, dict[str, float]
 
 
 def collect_prediction_rows(model, loader, device, args, node_feature_set: str, node_features: tuple[str, ...],
-                            capri_head=None):
+                            capri_head=None, next_heads=None):
     model.eval()
-    if capri_head is not None:
-        capri_head.eval()
+    for module in (capri_head, next_heads):
+        if module is not None:
+            module.eval()
     rows = []
     with torch.no_grad():
         for batch in loader:
             batch = batch.to(device)
             output = model(batch)
-            quality_pred = output["quality_pred"]
+            extra = next_heads(output, batch) if next_heads is not None else {}
+            quality_pred = reported_quality(output, extra, args)
             if quality_pred is None:
                 raise ValueError("Model did not produce quality predictions.")
+            extra_columns = export_columns(extra, args)
 
             graph_names = list(batch.graph_name)
             hdf5_paths = list(batch.hdf5_path)
@@ -350,7 +361,7 @@ def collect_prediction_rows(model, loader, device, args, node_feature_set: str, 
             capri_probs = (torch.softmax(capri_head(output["graph_embeddings"]), dim=1).cpu().tolist()
                            if capri_head is not None else [None] * len(predicted_values))
 
-            for sample_index, hdf5_path, graph_name, true_value, predicted_value, probs in zip(
+            for row_index, (sample_index, hdf5_path, graph_name, true_value, predicted_value, probs) in enumerate(zip(
                 sample_indices,
                 hdf5_paths,
                 graph_names,
@@ -358,7 +369,7 @@ def collect_prediction_rows(model, loader, device, args, node_feature_set: str, 
                 predicted_values,
                 capri_probs,
                 strict=True,
-            ):
+            )):
                 rows.append(
                     {
                         "sample_index": int(sample_index),
@@ -371,6 +382,7 @@ def collect_prediction_rows(model, loader, device, args, node_feature_set: str, 
                         "node_feature_set": node_feature_set,
                         "node_features": ",".join(node_features),
                         **({f"p_{name}": float(v) for name, v in zip(CAPRI_CLASSES, probs)} if probs else {}),
+                        **{name: float(values[row_index]) for name, values in extra_columns.items()},
                     }
                 )
     return rows
@@ -638,9 +650,10 @@ def trim_resumed_history(output_dir: Path, epoch: int, global_step: int) -> None
 
 
 def run_epoch(model, loader, optimizer, device, args, train: bool, balancer=None, scheduler=None,
-              adversary=None, state=None, ema=None, step_callback=None, capri_head=None) -> dict[str, float]:
+              adversary=None, state=None, ema=None, step_callback=None, capri_head=None,
+              next_heads=None) -> dict[str, float]:
     model.train(train)
-    for module in (adversary, capri_head):
+    for module in (adversary, capri_head, next_heads):
         if module is not None:
             module.train(train)
     totals: dict[str, float] = {}
@@ -655,13 +668,14 @@ def run_epoch(model, loader, optimizer, device, args, train: bool, balancer=None
 
         with torch.set_grad_enabled(train):
             output = forward_for_training(model, batch, args) if train else model(batch)
+            extra = next_heads(output, batch) if next_heads is not None else {}
             args._log_objective_gradients = bool(train and num_batches == 0 and getattr(args, "dockq_range_diagnostics", False))
             loss, metrics = compute_gate_loss(
                 model, batch, output, args, balancer=balancer, update_balancer=train
             )
             if getattr(args, "dockq_range_diagnostics", False) and not train:
                 truth.extend(batch.y.detach().cpu().view(-1).tolist())
-                predictions.extend(output["quality_pred"].detach().cpu().view(-1).tolist())
+                predictions.extend(reported_quality(output, extra, args).detach().cpu().view(-1).tolist())
                 targets.extend(Path(p).stem for p in batch.hdf5_path)
             for key in list(metrics):
                 if key.startswith("gradient_"):
@@ -690,6 +704,23 @@ def run_epoch(model, loader, optimizer, device, args, train: bool, balancer=None
                 loss = loss + args.rank_loss_weight * rank_loss
                 metrics["rank_loss"] = float(rank_loss.detach().cpu())
                 metrics["rank_pairs"] = n_pairs
+            if next_heads is not None:
+                for name, value in next_heads.losses(extra, batch, args).items():
+                    weight = getattr(args, NEXT_GEN_LOSS_WEIGHTS[name])
+                    if train:
+                        loss = loss + weight * value
+                    metrics[name] = float(value.detach().cpu())
+            if train and getattr(args, "selection_loss_weight", 0):
+                groups = torch.tensor([state.target_index[Path(p).stem] for p in batch.hdf5_path], device=device)
+                progress = state.global_step / max(state.total_steps, 1) if state is not None else 0.0
+                temperature = annealed_temperature(args.selection_temperature,
+                                                   args.selection_temperature_final, progress)
+                value, n_groups = selection_loss(args.selection_objective, ranking_score(output, extra, args),
+                                                 batch.y.float(), groups, temperature)
+                loss = loss + args.selection_loss_weight * value
+                metrics["selection_loss"] = float(value.detach().cpu())
+                metrics["selection_groups"] = n_groups
+                metrics["selection_temperature"] = temperature
             if train:
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(state.parameters if state is not None else model.parameters(),
@@ -705,7 +736,7 @@ def run_epoch(model, loader, optimizer, device, args, train: bool, balancer=None
                             and state.global_step % args.val_every_steps == 0):
                         step_callback()
                         model.train(True)
-                        for module in (adversary, capri_head):
+                        for module in (adversary, capri_head, next_heads):
                             if module is not None:
                                 module.train(True)
 
@@ -946,6 +977,44 @@ def main() -> None:
                         help="Maximum ratio between largest and smallest training bin weights")
     parser.add_argument("--dockq-range-diagnostics", action="store_true",
                         help="Export per-epoch range metrics; select checkpoints by exact graph-average MSE")
+    nxt = parser.add_argument_group("next-generation experiments (gate_run/NEXT_MODEL_PROPOSAL.md)")
+    nxt.add_argument("--geometry-sidecar-dir", default=None,
+        help="Directory of per-target sidecars from gate_run/next_gen/build_geometry_sidecars.py (C-alpha "
+             "positions, packing descriptors, per-residue deviation from native, per-edge native contacts).")
+    nxt.add_argument("--use-packing", action="store_true",
+        help="Append the sidecar's packing descriptors to the node features (experiment 3).")
+    nxt.add_argument("--top-heavy-fraction", type=float, default=0.0,
+        help="Share of every grouped chunk reserved for the target's own top decile (experiment 1). "
+             "Needs --targets-per-batch.")
+    nxt.add_argument("--top-heavy-quantile", type=float, default=0.9)
+    nxt.add_argument("--top-heavy-warmup-epochs", type=int, default=2,
+        help="Epochs over which the reserved share ramps up from uniform sampling.")
+    nxt.add_argument("--selection-loss-weight", type=float, default=0.0,
+        help="Weight of the top-weighted selection objective (experiment 2).")
+    nxt.add_argument("--selection-objective", choices=("expected_utility", "lambda", "lambda_exp"),
+                     default="expected_utility",
+        help="'expected_utility': negative expected DockQ under softmax(score/T), which becomes top-1 as T "
+             "falls. 'lambda': LambdaLoss with a linear gain; 'lambda_exp': the published 2**q gain.")
+    nxt.add_argument("--selection-temperature", type=float, default=0.1)
+    nxt.add_argument("--selection-temperature-final", type=float, default=0.02,
+        help="The temperature is annealed geometrically to this value over training.")
+    nxt.add_argument("--selection-head", action="store_true",
+        help="Train a second scalar head with the selection objective and rank with it, leaving the "
+             "regression head to keep its calibration (experiment 2).")
+    nxt.add_argument("--decomposed-weight", type=float, default=0.0,
+        help="Weight of the dense DockQ-component losses: per-contact native state, per-residue deviation "
+             "and ligand RMSD (experiment 4). Needs --geometry-sidecar-dir.")
+    nxt.add_argument("--composed-dockq-weight", type=float, default=0.0,
+        help="Weight of the MSE between the analytically composed DockQ and the label.")
+    nxt.add_argument("--use-composed-dockq", action="store_true",
+        help="Report and rank with the composed DockQ instead of the regression head's scalar.")
+    nxt.add_argument("--correction-weight", type=float, default=0.0,
+        help="Weight of the correction-field loss: the equivariant encoder's displacement against the true "
+             "shift toward the native pose (experiment 5). Needs --architecture egnn and the sidecars.")
+    nxt.add_argument("--correction-score-weight", type=float, default=0.0,
+        help="Weight of the MSE between the DockQ read off the correction field's invariants and the label.")
+    nxt.add_argument("--score-from-correction", action="store_true",
+        help="Report and rank with the score derived from the correction field.")
     anti = parser.add_argument_group("anti-memorization (DockQ generalization)")
     anti.add_argument("--val-every-steps", type=int, default=0,
         help="Also validate (and checkpoint if better) every N optimizer steps, not only at epoch ends.")
@@ -1011,7 +1080,34 @@ def main() -> None:
     anti_memorization_requested = (args.dockq_head_mode != "joint" or args.target_adversary_weight
         or augmentation_enabled(args) or args.decoys_per_target or args.ema_decay
         or args.capri_head_weight or args.rank_loss_weight or args.targets_per_batch)
-    if anti_memorization_requested and args.architecture != "gat":
+    next_gen_weights = (args.decomposed_weight, args.composed_dockq_weight, args.correction_weight,
+                        args.correction_score_weight, args.selection_loss_weight, args.top_heavy_fraction)
+    if not all(math.isfinite(v) and v >= 0 for v in next_gen_weights):
+        parser.error("the next-generation weights must be finite and nonnegative")
+    needs_sidecars = bool(args.use_packing or args.decomposed_weight or args.composed_dockq_weight
+                          or args.use_composed_dockq or args.correction_weight or args.correction_score_weight
+                          or args.score_from_correction)
+    if needs_sidecars and not args.geometry_sidecar_dir:
+        parser.error("these options need --geometry-sidecar-dir (gate_run/next_gen/build_geometry_sidecars.py)")
+    if (args.correction_weight or args.correction_score_weight or args.score_from_correction) \
+            and args.architecture != "egnn":
+        parser.error("the correction field needs --architecture egnn")
+    if args.score_from_correction and not args.correction_score_weight:
+        parser.error("--score-from-correction needs --correction-score-weight to train that head")
+    if args.use_composed_dockq and not (args.decomposed_weight and args.composed_dockq_weight):
+        parser.error("--use-composed-dockq needs --decomposed-weight and --composed-dockq-weight")
+    if args.top_heavy_fraction and not args.targets_per_batch:
+        parser.error("--top-heavy-fraction needs --targets-per-batch")
+    if not 0 <= args.top_heavy_fraction <= 1 or not 0 < args.top_heavy_quantile < 1:
+        parser.error("top-heavy-fraction must be in [0, 1] and top-heavy-quantile in (0, 1)")
+    if args.selection_loss_weight and not args.targets_per_batch:
+        parser.error("--selection-loss-weight needs --targets-per-batch so a batch holds decoys of one target")
+    if min(args.selection_temperature, args.selection_temperature_final) <= 0:
+        parser.error("the selection temperatures must be positive")
+    if args.selection_head and not args.selection_loss_weight:
+        parser.error("--selection-head needs --selection-loss-weight to train it")
+    next_gen_requested = bool(needs_sidecars or args.selection_loss_weight or args.top_heavy_fraction)
+    if anti_memorization_requested and args.architecture != "gat" and not next_gen_requested:
         parser.error("anti-memorization and high-DockQ options are implemented for the GAT architecture only")
     if anti_memorization_requested and (args.loss_weight_mode != "fixed" or args.checkpoint_metric != "target_mse"):
         parser.error("anti-memorization and high-DockQ options require fixed loss weights and --checkpoint-metric target_mse")
@@ -1073,9 +1169,13 @@ def main() -> None:
         optional_node_features_dir=args.optional_node_features_dir,
         model_list_dir=args.model_list_dir,
         edge_feature_transforms=edge_feature_transforms,
-        use_esm=args.use_esm, require_pos=args.architecture == "egnn",
+        use_esm=args.use_esm, require_pos=False,
         esm_sidecar_dir=args.esm_sidecar_dir,
-        exclude_models=args.exclude_random_negatives
+        exclude_models=args.exclude_random_negatives,
+        geometry_sidecar_dir=args.geometry_sidecar_dir,
+        use_packing=args.use_packing,
+        use_native_reference=bool(args.decomposed_weight or args.composed_dockq_weight
+                                  or args.correction_weight or args.correction_score_weight),
     )
     print("Dataset indexed.")
     first_graph = dataset[0]
@@ -1213,8 +1313,22 @@ def main() -> None:
     if args.targets_per_batch:
         kwargs = make_dataloader_kwargs(args, device, shuffle=False)
         kwargs.pop("batch_size"); kwargs.pop("shuffle")
-        batch_sampler = GroupedTargetBatchSampler([train_groups[path] for path in sorted(train_groups)],
-                                                  args.batch_size, args.targets_per_batch, seed=args.seed)
+        ordered_groups = [train_groups[path] for path in sorted(train_groups)]
+        if args.top_heavy_fraction:
+            # One read of the training labels, per target, in the sampler's own group order.
+            group_labels = [read_training_labels(dataset, [split_indices["train"][p] for p in group])
+                            for group in ordered_groups]
+            batch_sampler = TopHeavyGroupedBatchSampler(
+                ordered_groups, group_labels, args.batch_size, args.targets_per_batch, seed=args.seed,
+                top_fraction=args.top_heavy_fraction, top_quantile=args.top_heavy_quantile,
+                warmup_epochs=args.top_heavy_warmup_epochs)
+            reserved = int(round(args.top_heavy_fraction * (args.batch_size // args.targets_per_batch)))
+            print(f"Top-heavy sampling: {reserved} of every {args.batch_size // args.targets_per_batch} chunk "
+                  f"slots drawn from each target's top {100 * (1 - args.top_heavy_quantile):.0f}% by DockQ, "
+                  f"ramped over {args.top_heavy_warmup_epochs} epochs")
+        else:
+            batch_sampler = GroupedTargetBatchSampler(ordered_groups, args.batch_size, args.targets_per_batch,
+                                                      seed=args.seed)
         train_loader = DataLoader(train_dataset, batch_sampler=batch_sampler, **kwargs)
         print(f"Grouped batches: {args.targets_per_batch} targets x {args.batch_size // args.targets_per_batch} "
               f"decoys; {len(batch_sampler)} batches per epoch")
@@ -1272,7 +1386,8 @@ def main() -> None:
             loaders["training"] = DataLoader(train_dataset, **make_dataloader_kwargs(args, device, shuffle=False))
         for split_name, loader in loaders.items():
             rows = collect_prediction_rows(eval_model, loader, device, args,
-                node_feature_set=args.node_feature_set, node_features=dataset.node_features, capri_head=eval_capri_head)
+                node_feature_set=args.node_feature_set, node_features=dataset.node_features,
+                capri_head=eval_capri_head, next_heads=next_heads)
             save_prediction_rows(out_dir / f"{split_name}_predictions.csv", rows)
             if args.dockq_range_diagnostics:
                 report[split_name] = prediction_report([r['true_target'] for r in rows],
@@ -1298,6 +1413,7 @@ def main() -> None:
             node_feature_set=args.node_feature_set,
             node_features=dataset.node_features,
             capri_head=eval_capri_head,
+            next_heads=next_heads,
         )
         save_prediction_rows(out_dir / "test_predictions.csv", test_prediction_rows)
         if args.dockq_range_diagnostics:
@@ -1329,7 +1445,23 @@ def main() -> None:
     if args.rank_loss_weight > 0:
         print(f"Within-target ranking loss: weight {args.rank_loss_weight:g}, pairs with max DockQ >= "
               f"{args.dockq_hinge_start:g}, temperature {args.rank_temperature:g}")
-    trainable = list(model.parameters()) + [p for m in (adversary, capri_head) if m is not None for p in m.parameters()]
+    next_heads = NextGenHeads(args.latent_dim, args.hidden_dim, args.dropout,
+                              selection=args.selection_head,
+                              decomposed=bool(args.decomposed_weight or args.composed_dockq_weight),
+                              correction=bool(args.correction_score_weight)).to(device)
+    if not next_heads.active:
+        next_heads = None
+    else:
+        print("Next-generation heads: " + ", ".join(
+            name for name, on in (("selection", args.selection_head),
+                                  ("decomposed DockQ", bool(args.decomposed_weight)),
+                                  ("correction score", bool(args.correction_score_weight))) if on))
+    active_next_gen_metrics = tuple(
+        name for name in NEXT_GEN_HISTORY_NAMES
+        if (name in ("selection_loss", "selection_groups") and args.selection_loss_weight)
+        or (name in NEXT_GEN_LOSS_NAMES and getattr(args, NEXT_GEN_LOSS_WEIGHTS[name], 0)))
+    trainable = list(model.parameters()) + [p for m in (adversary, capri_head, next_heads)
+                                            if m is not None for p in m.parameters()]
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=args.weight_decay)
     scheduler = build_lr_scheduler(optimizer, args, steps_per_epoch=len(train_loader))
     ema = ModelEMA(model, args.ema_decay) if args.ema_decay else None
@@ -1404,7 +1536,8 @@ def main() -> None:
         optimizer.load_state_dict(resumed["optimizer_state_dict"])
         if scheduler is not None:
             scheduler.load_state_dict(resumed["scheduler_state_dict"])
-        for name, module in (("capri_head", capri_head), ("adversary", adversary)):
+        for name, module in (("capri_head", capri_head), ("adversary", adversary),
+                             ("next_heads", next_heads)):
             if module is not None:
                 module.load_state_dict(resumed[f"{name}_state_dict"])
         if ema is not None:
@@ -1425,7 +1558,8 @@ def main() -> None:
         set_rng_state(resumed["rng"])
     last_epoch = args.stop_after_epoch or args.epochs
     if initial_checkpoint is not None:
-        initial_metrics = run_epoch(model, val_loader, optimizer, device, args, train=False, balancer=balancer)
+        initial_metrics = run_epoch(model, val_loader, optimizer, device, args, train=False, balancer=balancer,
+                                next_heads=next_heads)
         state.best_val_metric = initial_metrics[args.checkpoint_metric]
         (output_dir / "initial_validation.json").write_text(json.dumps(initial_metrics["_dockq_report"], indent=2) + "\n")
         initial_checkpoint.update(args=vars(args), best_epoch=0, best_loss=state.best_val_metric,
@@ -1459,6 +1593,8 @@ def main() -> None:
         }
         if capri_head is not None:
             payload["capri_head_state_dict"] = capri_head.state_dict()
+        if next_heads is not None:
+            payload["next_heads_state_dict"] = next_heads.state_dict()
         if adversary is not None:
             payload["target_adversary_state_dict"] = adversary.state_dict()
             payload["target_adversary_targets"] = sorted(target_index, key=target_index.get)
@@ -1477,6 +1613,7 @@ def main() -> None:
             optimizer_state_dict=optimizer.state_dict(),
             scheduler_state_dict=scheduler.state_dict() if scheduler is not None else None,
             capri_head_state_dict=capri_head.state_dict() if capri_head is not None else None,
+            next_heads_state_dict=next_heads.state_dict() if next_heads is not None else None,
             adversary_state_dict=adversary.state_dict() if adversary is not None else None,
             ema_shadow=ema.shadow if ema is not None else None, ema_updates=ema.updates if ema is not None else None,
             balancer=balancer,
@@ -1497,7 +1634,7 @@ def main() -> None:
             return state.last_val_metrics, False
         with (ema.applied(model) if ema is not None else nullcontext()), torch.no_grad():
             val_metrics = run_epoch(model, val_loader, optimizer, device, args, train=False, balancer=balancer,
-                                    capri_head=capri_head)
+                                    capri_head=capri_head, next_heads=next_heads)
             saved = val_metrics[args.checkpoint_metric] < state.best_val_metric
             if saved:
                 state.best_val_metric = val_metrics[args.checkpoint_metric]
@@ -1549,7 +1686,8 @@ def main() -> None:
 
     with history_path.open("w" if resumed is None else "a", newline="", encoding="ascii") as history_file:
         writer = csv.DictWriter(history_file, fieldnames=make_history_fieldnames(
-            adversary is not None, capri=capri_head is not None, rank=bool(args.rank_loss_weight)))
+            adversary is not None, capri=capri_head is not None, rank=bool(args.rank_loss_weight),
+            next_gen=active_next_gen_metrics))
         if resumed is None:
             writer.writeheader()
 
@@ -1558,14 +1696,15 @@ def main() -> None:
             epoch_start = time.monotonic()
             train_metrics = run_epoch(
                 model, train_loader, optimizer, device, args, train=True, balancer=balancer, scheduler=scheduler,
-                adversary=adversary, state=state, ema=ema, capri_head=capri_head,
+                adversary=adversary, state=state, ema=ema, capri_head=capri_head, next_heads=next_heads,
                 step_callback=lambda epoch=epoch: validate(epoch, end_of_epoch=False),
             )
             val_metrics, saved = validate(epoch, end_of_epoch=True)
             with torch.no_grad():
                 test_metrics = ({name: float("nan") for name in LOSS_METRIC_NAMES}
                                 if args.validation_only_during_training else
-                                run_epoch(model, test_loader, optimizer, device, args, train=False, balancer=balancer))
+                                run_epoch(model, test_loader, optimizer, device, args, train=False, balancer=balancer,
+                                          next_heads=next_heads))
 
             writer.writerow(
                 flatten_history_row(
@@ -1610,6 +1749,8 @@ def main() -> None:
     model.load_state_dict(checkpoint["model_state_dict"])
     if capri_head is not None:
         capri_head.load_state_dict(checkpoint["capri_head_state_dict"])
+    if next_heads is not None:
+        next_heads.load_state_dict(checkpoint["next_heads_state_dict"])
     # Validation predictions/metrics from the selected checkpoint are exported in every mode.
     export_diagnostic_predictions()
     if args.no_test_evaluation:
