@@ -60,6 +60,12 @@ def build(graph_path, native_path, out_path, pdb_dirs=(), pattern='{model}.pdb',
             names = list(graphs.keys())[:limit]
             for name in names:
                 group = graphs[name]
+                # A few decoy groups in the original cohort's graph files are incomplete (no node_reference or
+                # no contacts), so skip them with a reason rather than failing the whole target.
+                if not isinstance(group, h5py.Group) or 'node_reference' not in group \
+                        or 'edge_features' not in group or 'contacts' not in group['edge_features']:
+                    skipped.append((name, 'incomplete graph group'))
+                    continue
                 structure = model_structure(name, pdb_dirs, pattern, opened)
                 if structure is None:
                     skipped.append((name, 'no structure'))
