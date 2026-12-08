@@ -7,8 +7,8 @@ order (checked by sequence; a model whose residues do not match the graph is ski
         --pdb-dir <pdbs>/sampled_1acb --out <sidecars>/1acb.hdf5
 
 Model structures come either from a directory of PDB files (``--pdb-dir``, repeatable, with ``--pdb-pattern``
-naming them from the graph's group name) or from the extra-scoring model HDF5 (``--models-h5``, gzip-compressed
-PDB text at ``/<set>/<model>/H``).
+naming them from the graph's group name) or from the extra-scoring model HDF5 (``--models-h5``, PDB text as a
+uint8 dataset at ``/<set>/<model>/H``).
 
 ``--check`` recomputes DockQ from the parts and compares it with the graph's stored DockQ, which is the test
 that the whole pipeline - node alignment, contacts, superposition - is right.
@@ -39,7 +39,11 @@ def model_structure(name, pdb_dirs, pattern, models):
         for group in ('sampled', 'random'):
             if group in handle and name in handle[group]:
                 raw = np.asarray(handle[group][name]['H'][()], dtype=np.uint8).tobytes()
-                return read_pdb(gzip.decompress(raw).decode())
+                # The dataset is plain PDB text written with HDF5's own gzip filter, which h5py has already
+                # undone by the time we see it; only decompress when the bytes really are a gzip member.
+                if raw[:2] == b'\x1f\x8b':
+                    raw = gzip.decompress(raw)
+                return read_pdb(raw.decode())
     return None
 
 
