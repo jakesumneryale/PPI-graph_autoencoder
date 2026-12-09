@@ -25,8 +25,8 @@ import h5py
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from geometry_features import (PACKING_COLUMNS, align_nodes, dockq_from_parts, native_reference,  # noqa: E402
-                               packing_features, read_pdb)
+from geometry_features import (PACKING_COLUMNS, align_native_chains, align_nodes,  # noqa: E402
+                               dockq_from_parts, native_reference, packing_features, read_pdb)
 
 
 def model_structure(name, pdb_dirs, pattern, models):
@@ -49,7 +49,10 @@ def model_structure(name, pdb_dirs, pattern, models):
 
 def build(graph_path, native_path, out_path, pdb_dirs=(), pattern='{model}.pdb', models_h5=(),
           limit=None, sasa_points=200, check=False, quiet=False):
-    native = read_pdb(str(native_path))
+    with open(native_path) as handle:
+        native_lines = handle.readlines()
+    native = read_pdb(native_lines)
+    matched = False                        # whether the native's chain order has been checked against a model
     opened = [h5py.File(p, 'r') for p in models_h5]
     written, skipped, checks = 0, [], []
     try:
@@ -70,6 +73,8 @@ def build(graph_path, native_path, out_path, pdb_dirs=(), pattern='{model}.pdb',
                 if structure is None:
                     skipped.append((name, 'no structure'))
                     continue
+                if not matched:
+                    native, matched = align_native_chains(native_lines, native, structure), True
                 try:
                     chain_index = align_nodes(structure, group['node_reference'][()])
                     contacts = np.asarray(group['edge_features']['contacts'][()], dtype=np.int64)

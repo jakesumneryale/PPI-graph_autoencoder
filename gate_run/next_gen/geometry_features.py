@@ -108,6 +108,34 @@ class Structure:
         return np.asarray([lookup[c] for c in self.res_chain], dtype=np.int64)
 
 
+def reorder_chains(lines, order):
+    """The same PDB lines with their chains emitted in ``order`` (a list of chain ids)."""
+    groups = {}
+    for line in lines:
+        if line.startswith('ATOM') or line.startswith('HETATM'):
+            groups.setdefault(line[21], []).append(line)
+    return [line for chain in order for line in groups.get(chain, [])]
+
+
+def align_native_chains(native_lines, native, model):
+    """The native with its chains in the model's chain order.
+
+    Some native files list the two chains in the opposite order to the models, which makes the
+    residue-by-residue comparison in ``native_reference`` fail although the structures hold the same
+    residues. Reordering is only accepted when it makes the sequences agree exactly.
+    """
+    if native.sequence == model.sequence:
+        return native
+    order = list(dict.fromkeys(model.res_chain.tolist()))
+    if sorted(order) != sorted(set(native.res_chain.tolist())):
+        return native
+    try:
+        candidate = read_pdb(reorder_chains(native_lines, order))
+    except ValueError:
+        return native
+    return candidate if candidate.sequence == model.sequence else native
+
+
 def read_pdb(path_or_text):
     if isinstance(path_or_text, (list, tuple)):
         return Structure(path_or_text)
@@ -311,12 +339,13 @@ def kabsch(mobile, reference):
 def native_reference(model, native, chain_index, graph_contacts):
     """Per-residue deviation from native, per-edge native-contact labels, and the DockQ ingredients.
 
-    ``graph_contacts`` is the graph's (E, 2) contact table in its own order. Chain 1 is treated as the
-    receptor: it is superposed, so the remaining deviation of chain 2 is the docking error.
+    ``graph_contacts`` is the graph's (E, 2) contact table in its own order. The larger chain is the receptor,
+    as in DockQ: it is superposed, so the remaining deviation of the ligand chain is the docking error. The
+    graph's chain 1 is not always the larger one, and superposing the smaller chain inflates LRMSD.
     """
     if model.sequence != native.sequence:
         raise ValueError('model and native sequences differ')
-    receptor = chain_index == 0
+    receptor = chain_index == (0 if (chain_index == 0).sum() >= (chain_index == 1).sum() else 1)
     rotation, translation = kabsch(model.ca[receptor], native.ca[receptor])
     aligned = model.ca @ rotation.T + translation
     deviation = np.linalg.norm(aligned - native.ca, axis=1)
