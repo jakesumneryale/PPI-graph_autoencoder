@@ -231,6 +231,9 @@ _NEXT_GEN = Path(__file__).resolve().parent / "gate_run" / "next_gen"
 if str(_NEXT_GEN) not in sys.path:
     sys.path.insert(0, str(_NEXT_GEN))
 from geometry_features import PACKING_SCALES as _PACKING_SCALES_TUPLE  # noqa: E402
+# Both re-exported: dockq_from_parts recomposes a relabelled decoy, and the broken-target list is the
+# default scope of that relabelling. geometry_features is the definition the sidecars are built with.
+from geometry_features import BROKEN_DOCKQ_LABEL_TARGETS, dockq_from_parts  # noqa: E402,F401
 PACKING_SCALES = np.asarray(_PACKING_SCALES_TUPLE, dtype=np.float32)
 
 # One open sidecar handle per process, keyed by pid so a forked or spawned loader worker never inherits or
@@ -288,6 +291,8 @@ class ProteinGraphHDF5Dataset(Dataset):
         geometry_sidecar_dir: str | Path | None = None,
         use_packing: bool = False,
         use_native_reference: bool = False,
+        relabel_from_sidecar: bool = False,
+        relabel_targets: Sequence[str] | None = BROKEN_DOCKQ_LABEL_TARGETS,
     ) -> None:
         self.paths = _resolve_hdf5_paths(paths)
         # Sidecars written by gate_run/next_gen/build_geometry_sidecars.py: C-alpha positions, packing
@@ -295,8 +300,16 @@ class ProteinGraphHDF5Dataset(Dataset):
         self.geometry_sidecar_dir = Path(geometry_sidecar_dir) if geometry_sidecar_dir else None
         self.use_packing = bool(use_packing)
         self.use_native_reference = bool(use_native_reference)
-        if (self.use_packing or self.use_native_reference) and self.geometry_sidecar_dir is None:
-            raise ValueError("packing features and native references need geometry_sidecar_dir")
+        # The stored target_scores/DockQ of a few original-cohort targets disagrees with the geometry it is
+        # supposed to describe (see gate_run/next_gen/relabel_from_sidecars.py). With this on, y is composed
+        # from the sidecar's own Fnat/iRMSD/LRMSD instead, so the label and the geometry agree by
+        # construction. Only BROKEN_DOCKQ_LABEL_TARGETS are relabelled unless relabel_targets says otherwise;
+        # None relabels every target, which is a deliberate choice, not the safe default.
+        self.relabel_from_sidecar = bool(relabel_from_sidecar)
+        self.relabel_targets = None if relabel_targets is None else frozenset(relabel_targets)
+        if (self.use_packing or self.use_native_reference or self.relabel_from_sidecar) \
+                and self.geometry_sidecar_dir is None:
+            raise ValueError("packing features, native references and relabelling need geometry_sidecar_dir")
         self.esm_sidecar_dir = Path(esm_sidecar_dir) if esm_sidecar_dir else None
         self.use_esm = use_esm
         self.require_pos = require_pos
@@ -638,7 +651,9 @@ class ProteinGraphHDF5Dataset(Dataset):
             data.lrmsd = torch.tensor([sidecar["lrmsd"]], dtype=torch.float32)
             data.n_native_contacts = torch.tensor([sidecar["n_native_contacts"]], dtype=torch.float32)
             data.fnat = torch.tensor([sidecar["fnat"]], dtype=torch.float32)
-        if self._has_target(group):
+        if sidecar.get("dockq") is not None:
+            data.y = torch.tensor([sidecar["dockq"]], dtype=torch.float32)
+        elif self._has_target(group):
             target = float(group["target_scores"][self.target_name][()])
             data.y = torch.tensor([target], dtype=torch.float32)
         return data
@@ -664,6 +679,16 @@ class ProteinGraphHDF5Dataset(Dataset):
             out["n_native_contacts"] = float(group.attrs["n_native_contacts"])
             out["fnat"] = float(group.attrs["fnat"])
             out["lrmsd"] = float(group.attrs["lrmsd"])
+        if self.relabel_from_sidecar \
+                and (self.relabel_targets is None or sample.path.stem in self.relabel_targets):
+            missing = [key for key in ("fnat", "irmsd", "lrmsd") if key not in group.attrs]
+            if missing:
+                # Silently falling back to the stored label would train on exactly what relabelling is
+                # meant to replace, so an incomplete sidecar is fatal rather than ignored.
+                raise KeyError(f"{sample}: cannot relabel, sidecar is missing {', '.join(missing)}; "
+                               f"rebuild {path} with build_geometry_sidecars.py")
+            out["dockq"] = dockq_from_parts(float(group.attrs["fnat"]), float(group.attrs["irmsd"]),
+                                            float(group.attrs["lrmsd"]))
         for key, expected in (("pos", num_nodes), ("packing", num_nodes), ("node_dev", num_nodes),
                               ("target_shift", num_nodes), ("edge_native", num_edges)):
             if out.get(key) is not None and len(out[key]) != expected:

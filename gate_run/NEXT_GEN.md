@@ -117,3 +117,61 @@ it has not solved the problem.
 * The sidecars need the natives; the 146 original targets' natives have to be copied to the cluster first.
 * The decoys are the existing ZDOCK ensembles. Perturbed-native augmentation, which is the other half of the
   equivariant proposal, is not built here.
+
+## Relabelling: `gate_run/next_gen/relabel_from_sidecars.py`
+
+The stored `target_scores/DockQ` of five original-cohort targets disagrees with the structures it describes.
+`natives_H` was checked against the deposited crystals (receptor superposed, ligand RMSD 0.000 Å on all seven
+targets probed, broken and control alike), so the reference is right and the labels are wrong: monotonically
+compressed, capping at 0.42–0.54 where the geometry puts the best poses at 0.88–0.95. The stored value sits
+below the arithmetic floor the recomputed RMSDs allow — solving for the implied Fnat gives −0.19 to −0.62 —
+so the labelling used a reference whose ligand chain sits roughly 4–5 Å off the crystal pose. That reference
+is not on disk, and the graphs store only `DockQ`, no components, so it cannot be identified from the dataset.
+
+The ranking is intact (ρ between stored and recomputed is 0.983–0.997), so within-target Spearman is barely
+affected. What the labels corrupt is everything on the DockQ scale: MSE, offset, spread, and reported top-1.
+All five targets claim **zero** decoys at DockQ ≥ 0.8 when 45–388 of each target's decoys are that good.
+
+```bash
+# the five broken targets, which is the default scope
+python gate_run/next_gen/relabel_from_sidecars.py \
+    --sidecar-dir <sidecars> --graph-dir <expansion graphs> --graph-dir <original graphs> \
+    --out gate_run/next_gen/relabel/corrected_labels.csv
+
+# --targets all audits every sidecar instead, to see what relabelling the whole set would change
+```
+
+It writes a per-decoy CSV and a per-target summary and changes nothing in place. To train or evaluate on the
+corrected labels, pass `--relabel-from-sidecar` to `train_gate.py` (or `relabel_from_sidecar=True` to
+`ProteinGraphHDF5Dataset`); it recomposes the same value from the sidecar's own Fnat/iRMSD/LRMSD, so label
+and geometry agree by construction. `--relabel-targets` overrides the scope, and `--relabel-targets all`
+relabels every target.
+
+`--targets all` over all 562 sidecars bounds the damage. Only 19 targets move by as much as 0.002, and there
+is a clean gap between the five and everything else: they are the only targets anywhere in the set whose
+corrected label exceeds the stored one by more than 0.1, which is the signature of the defect. The other
+fourteen move the other way, stored slightly above corrected, which is the Cα-vs-backbone difference below
+and not a broken label. The eight rows that matter:
+
+| target | mean \|Δ\| | ρ(stored, corrected) | stored max | corrected max | decoys ≥ 0.8 |
+|---|---|---|---|---|---|
+| 4je3 | 0.2264 | 0.983 | 0.419 | 0.916 | 0 → 388 |
+| 1us7 | 0.1485 | 0.989 | 0.451 | 0.883 | 0 → 63 |
+| 2bkr | 0.1333 | 0.997 | 0.530 | 0.952 | 0 → 268 |
+| 2wmp | 0.1273 | 0.995 | 0.536 | 0.914 | 0 → 246 |
+| 1fc2 | 0.1099 | 0.993 | 0.497 | 0.880 | 0 → 45 |
+| 7n1n | 0.0298 | 0.946 | 0.970 | 0.973 | 179 → 176 |
+| 1fle | 0.0213 | 1.000 | 0.925 | 0.826 | 172 → **28** |
+| 3sgb | 0.0109 | 1.000 | 0.924 | 0.874 | 233 → 218 |
+
+The top five are relabelled; the bottom three are not, and that is deliberate. The sidecars' iRMSD and LRMSD
+are computed over Cα atoms where canonical DockQ uses backbone N/CA/C/O for iRMSD. That costs about 0.001 on
+550 targets, but 0.02–0.09 on `1fle` and `3sgb`, and on `1fle` it moves 144 decoys across the 0.8 line
+downward — there the recomposition is the less accurate of the two labels, so replacing it would introduce
+error rather than remove it. Relabelling only the five keeps the provenance mixed but makes every change an
+improvement: they are the only targets where the stored label is arithmetically incompatible with its own
+geometry. Making `native_reference` superpose backbone atoms would make the relabelling canonical everywhere
+and is the better long-run answer; the sidecars store Cα positions alone, so that needs another build pass.
+
+`4je3`'s reported top-1 of 0.404 against a stored maximum of 0.419 becomes roughly 0.90, and `4je3` stops
+being the largest prediction offset (+0.201) and spread (1.867) of all 199 evaluated targets.

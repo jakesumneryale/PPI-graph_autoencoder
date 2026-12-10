@@ -379,6 +379,15 @@ def native_reference(model, native, chain_index, graph_contacts):
                 irmsd=irmsd, lrmsd=lrmsd, n_native_contacts=len(native_contacts))
 
 
+# The targets whose stored target_scores/DockQ is incompatible with its own geometry: the label is
+# monotonically compressed, capping at 0.42-0.54 where the structures put the best poses at 0.88-0.95, and
+# solving DockQ for the implied Fnat gives a negative number. gate_run/NEXT_GEN.md has the evidence. These
+# are the only targets whose labels are worth replacing: elsewhere the stored and recomposed labels agree to
+# about 0.001, and on 1fle and 3sgb the recomposition is the less accurate of the two, because the RMSDs here
+# are over C-alpha atoms where DockQ's iRMSD is over the backbone.
+BROKEN_DOCKQ_LABEL_TARGETS = ('1fc2', '1us7', '2bkr', '2wmp', '4je3')
+
+
 def scale_rms(value, d):
     """DockQ's RMS scaling, 1 / (1 + (x/d)^2)."""
     return 1.0 / (1.0 + (value / d) ** 2)

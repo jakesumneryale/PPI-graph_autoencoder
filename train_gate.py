@@ -83,6 +83,15 @@ def parse_feature_transforms(raw: str | None) -> dict[str, str]:
     return transforms
 
 
+def resolve_relabel_targets(args) -> dict:
+    """The dataset's relabel_targets keyword, or nothing so it keeps its own default of the broken five."""
+    if args.relabel_targets is None:
+        return {}
+    if [item.lower() for item in args.relabel_targets] == ["all"]:
+        return {"relabel_targets": None}
+    return {"relabel_targets": tuple(args.relabel_targets)}
+
+
 def resolve_edge_recon_features(args, edge_features: tuple[str, ...]) -> tuple[str, ...]:
     if args.edge_recon_features is None:
         return edge_features
@@ -983,6 +992,13 @@ def main() -> None:
              "positions, packing descriptors, per-residue deviation from native, per-edge native contacts).")
     nxt.add_argument("--use-packing", action="store_true",
         help="Append the sidecar's packing descriptors to the node features (experiment 3).")
+    nxt.add_argument("--relabel-from-sidecar", action="store_true",
+        help="Take DockQ from the sidecar's own Fnat/iRMSD/LRMSD instead of the graph's stored label, for "
+             "the targets whose stored label contradicts its geometry (geometry_features."
+             "BROKEN_DOCKQ_LABEL_TARGETS; see gate_run/NEXT_GEN.md). Needs --geometry-sidecar-dir.")
+    nxt.add_argument("--relabel-targets", nargs="*", default=None, metavar="TARGET",
+        help="Override which targets --relabel-from-sidecar applies to. 'all' relabels every target, which "
+             "also replaces labels that are already right; name targets to relabel just those.")
     nxt.add_argument("--top-heavy-fraction", type=float, default=0.0,
         help="Share of every grouped chunk reserved for the target's own top decile (experiment 1). "
              "Needs --targets-per-batch.")
@@ -1086,7 +1102,9 @@ def main() -> None:
         parser.error("the next-generation weights must be finite and nonnegative")
     needs_sidecars = bool(args.use_packing or args.decomposed_weight or args.composed_dockq_weight
                           or args.use_composed_dockq or args.correction_weight or args.correction_score_weight
-                          or args.score_from_correction)
+                          or args.score_from_correction or args.relabel_from_sidecar)
+    if args.relabel_targets is not None and not args.relabel_from_sidecar:
+        parser.error("--relabel-targets needs --relabel-from-sidecar")
     if needs_sidecars and not args.geometry_sidecar_dir:
         parser.error("these options need --geometry-sidecar-dir (gate_run/next_gen/build_geometry_sidecars.py)")
     if (args.correction_weight or args.correction_score_weight or args.score_from_correction) \
@@ -1176,6 +1194,8 @@ def main() -> None:
         use_packing=args.use_packing,
         use_native_reference=bool(args.decomposed_weight or args.composed_dockq_weight
                                   or args.correction_weight or args.correction_score_weight),
+        relabel_from_sidecar=args.relabel_from_sidecar,
+        **resolve_relabel_targets(args),
     )
     print("Dataset indexed.")
     first_graph = dataset[0]
