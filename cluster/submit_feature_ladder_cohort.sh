@@ -41,10 +41,18 @@ cd "$PROJECT_DIR"
 run_dir() { echo "$EXP/${1}_seed${2}"; }
 job_name() { printf 'fl_%s_s%s_e%02d' "$1" "$2" "$3"; }
 
-# Per-rung features. edge_recon_features is held fixed at the core edge features on every rung, so the
-# reconstruction half of the loss is identical and only the inputs change.
-rung_args() {
-  local node edge extra=()
+# Per-rung features, written into RUNG_ARGS. edge_recon_features is held fixed at the core edge features on
+# every rung, so the reconstruction half of the loss is identical and only the inputs change.
+#
+# Every rung states both normalisation options, and the lower ones state them EMPTY. configs/gate_rank.toml sets
+# edge_feature_transforms and standardize_edge_features for the full feature set; the config becomes argparse's
+# defaults, so dropping voronoi_contact_area from --edge-features without clearing them leaves a transform naming
+# a feature the rung does not use, which ProteinGraphHDF5Dataset rejects with a KeyError seconds into the job.
+# RUNG_ARGS is an array because an empty word does not survive the unquoted command substitution that a
+# string-returning function requires.
+RUNG_ARGS=()
+set_rung_args() {
+  local node edge extra=(--edge-feature-transforms "" --standardize-edge-features "")
   case "$1" in
     core)
       node="aa_type,chain,interface_nodes"
@@ -68,10 +76,9 @@ rung_args() {
              --standardize-edge-features "voronoi_contact_area,v_es") ;;
     *) echo "Unknown rung: $1" >&2; return 2 ;;
   esac
-  # v_es is signed, so it is z-scored but never log1p'd. Rungs without the Voronoi area pass neither option, and
-  # --standardize-edge-features would be rejected for naming a feature that is not in --edge-features.
-  echo --node-features "$node" --edge-features "$edge" \
-       --edge-recon-features "interface_edges,ca_dist" "${extra[@]}"
+  # v_es is signed, so it is z-scored but never log1p'd.
+  RUNG_ARGS=(--node-features "$node" --edge-features "$edge"
+             --edge-recon-features "interface_edges,ca_dist" "${extra[@]}")
 }
 
 train_args() {   # options shared by every chunk of every rung
@@ -92,8 +99,9 @@ submit_chunk() {   # rung seed stop_epoch [dependency] -> prints job id
   [[ -n ${MAIL_USER:-} ]] && args+=(--mail-user="$MAIL_USER")
   [[ -n $dep ]] && args+=(--dependency="afterok:$dep" --kill-on-invalid-dep=yes)
   # shellcheck disable=SC2046
+  set_rung_args "$rung"
   local cmd=(sbatch "${args[@]}" cluster/train_gate_chunk.slurm "$CONFIG" "$out" "$seed" "$stop" \
-             $(train_args) $(rung_args "$rung"))
+             $(train_args) "${RUNG_ARGS[@]}")
   if [[ -n ${DRY_RUN:-} ]]; then echo "${cmd[*]}" >&2; echo "DRY${rung}${seed}${stop}"; return; fi
   mkdir -p "$out/logs"; "${cmd[@]}"
 }
@@ -118,7 +126,7 @@ train)
   done
   for r in "${RUNG_LIST[@]}"; do for s in "${SEED_LIST[@]}"; do
     [[ -e $(run_dir "$r" "$s") ]] && { echo "Refusing to reuse $(run_dir "$r" "$s"); move it away first." >&2; exit 2; }
-    rung_args "$r" > /dev/null
+    set_rung_args "$r"
   done; done
 
   # One symlink data directory with all 563 graphs and the staged manifest for this fold.
@@ -143,12 +151,27 @@ for split in m['splits'].values():
     split['paths'] = [f'{data}/{t}.hdf5' for t in split['targets']]
 open(path, 'w').write(json.dumps(m, indent=2) + '\n')
 PY
-  # Cheap login-node check that every rung's options resolve; no data is read.
+  # Cheap login-node check that every rung's options resolve; no data is read. --print-config returns before the
+  # dataset is built, so it cannot reach the check that ProteinGraphHDF5Dataset makes on its arguments: repeat it
+  # here, against the resolved configuration, so an option inherited from $CONFIG cannot kill the job on the node.
   for r in "${RUNG_LIST[@]}"; do
+    set_rung_args "$r"
     # shellcheck disable=SC2046
-    python train_gate.py --config "$CONFIG" $(train_args) $(rung_args "$r") \
-      --output-dir /tmp/unused --print-config > /dev/null \
+    python train_gate.py --config "$CONFIG" $(train_args) "${RUNG_ARGS[@]}" \
+      --output-dir /tmp/unused --print-config > "$EXP/staged/resolved_$r.toml" \
       || { echo "Rung $r did not resolve; nothing submitted." >&2; exit 2; }
+    python - "$r" "$EXP/staged/resolved_$r.toml" <<'PY' || exit 2
+import re, sys
+rung, path = sys.argv[1:3]
+cfg = dict(re.findall(r'^(\w+) = "(.*)"$', open(path).read(), re.M))
+names = lambda key: {s.strip() for s in cfg.get(key, "").split(",") if s.strip()}
+edges = names("edge_features")
+normalized = names("standardize_edge_features") | {p.split("=")[0].strip() for p in names("edge_feature_transforms")}
+missing = sorted(normalized - edges)
+if missing:
+    sys.exit(f"Rung {rung}: {missing} transformed or standardized but absent from edge_features "
+             f"{sorted(edges)}; nothing submitted.")
+PY
   done
 
   echo "Fold $FOLD, $EPOCHS epochs, chunks of $CHUNK. Top rung reused from $CV/fold$FOLD."

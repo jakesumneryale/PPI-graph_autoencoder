@@ -25,7 +25,10 @@ Five cumulative rungs, seeds 7/17/27, on **one fold** of `gate_run/full_cohort_s
 
 `edge_recon_features` is pinned to `interface_edges,ca_dist` on every rung, so the reconstruction half of the loss
 is identical throughout and only the encoder's inputs change. The Voronoi area is log1p'd then z-scored; `v_es` is
-signed, so it is z-scored only.
+signed, so it is z-scored only. Every rung passes `--edge-feature-transforms` and `--standardize-edge-features`
+explicitly, empty on the rungs below `voronoi`: `configs/gate_rank.toml` sets both for the full feature set and the
+config supplies argparse's defaults, so a rung that merely drops `voronoi_contact_area` from `--edge-features`
+inherits a transform for a feature it does not use and dies in `ProteinGraphHDF5Dataset`.
 
 **One fold, not five.** The ladder needs a paired comparison between feature sets on a common test set, not
 coverage of all 199 eligible targets. A 5-fold ladder would be 60 runs (~4,900 GPU-hours) to answer the same
